@@ -1,0 +1,387 @@
+desc: DSOTM MIDI Router
+// Replaces MIDI Dash. Receives all MIDI (FCB1010 on CH16, Juno DS on CH1).
+// Outputs processed MIDI to the track's hardware out (loopMIDI Port).
+//
+// FCB Bank 1: Notes 36/37/38/39 = Taurus bass (buttons 1/6/2/7)
+//             CC 20=sec_fwd  CC 21=sec_back  CC 23=panic
+//             CC 24/25/26=sample a/b/c  CC 28/29=expr/mod
+// FCB Bank 2: CC 30-38 = arm songs 1-9
+// Key split:  CH1 notes < 60 → CH2 (lower/left), ≥ 60 → CH1 arp pipeline
+//
+// To fill in arm patches and sample notes, search for "EDIT:" below.
+
+@init
+
+// ── Memory layout (flat array, all doubles) ─────────────────────────────
+// Taurus notes:  mem[0..35]    (s-1)*4 + slot(0-3)
+// Sect counts:   mem[40..138]  (s-1)*11 + 10  (only count cell used)
+// Sect samples:  mem[185..454] (s-1)*30 + sec*3 + slot(0=a,1=b,2=c)
+// Split held:    mem[460..587] note → channel (0 = not held)
+// Arp on:        mem[600..615] ch-1 → 0/1
+// Arp steps:     mem[620..715] (ch-1)*6 + step*2 → interval; +1 → vel
+// Arp roots:     mem[720..2767] (ch-1)*128 + note → 0/1
+// Sect CH1 PC:   mem[3000..3089] (s-1)*10 + idx
+// Sect CH2 PC:   mem[3100..3189] (s-1)*10 + idx
+// Sect CH3 PC:   mem[3200..3289] (s-1)*10 + idx
+// Sect CH4 PC:   mem[3300..3389] (s-1)*10 + idx
+// Sect CC ExprA: mem[3400..3489] (s-1)*10 + idx  (-1 = default CC11)
+// Sect CC ExprB: mem[3500..3589] (s-1)*10 + idx  (-1 = default CC1)
+
+memset(0, -1, 460);          // all song data defaults to -1 (skip)
+memset(460, 0, 128);         // split_held: 0 = not held
+memset(600, 0, 16);          // arp_on: all off
+memset(720, 0, 2048);        // arp_roots: none active
+memset(3000, -1, 590);       // all per-section data: -1 until filled
+
+// Default arp steps: major triad (root, +4, +7) at vel 96
+_i = 0;
+loop(16,
+  _b = 620 + _i*6;
+  mem[_b]=0; mem[_b+1]=96; mem[_b+2]=4; mem[_b+3]=96; mem[_b+4]=7; mem[_b+5]=96;
+  _i += 1;
+);
+
+// State
+current_song = 0;
+current_idx  = 0;
+th0 = th1 = th2 = th3 = -1;   // taurus held note per FCB note 36/37/38/39
+current_cc_a = 11;             // ExprA target CC (11 = expression, updated per section)
+current_cc_b = 1;              // ExprB target CC (1 = mod wheel, updated per section)
+
+// ── Accessors ────────────────────────────────────────────────────────────
+
+function get_taurus(s, slot)   ( mem[(s-1)*4 + slot] );
+function get_sec_count(s)      ( mem[40 + (s-1)*11 + 10] );
+function get_sample(s, sec, sl)( mem[185 + (s-1)*30 + sec*3 + sl] );
+function get_sect_ch1(s, idx)  ( mem[3000 + (s-1)*10 + idx] );
+function get_sect_ch2(s, idx)  ( mem[3100 + (s-1)*10 + idx] );
+function get_sect_ch3(s, idx)  ( mem[3200 + (s-1)*10 + idx] );
+function get_sect_ch4(s, idx)  ( mem[3300 + (s-1)*10 + idx] );
+function get_sect_cc_a(s, idx) ( mem[3400 + (s-1)*10 + idx] );
+function get_sect_cc_b(s, idx) ( mem[3500 + (s-1)*10 + idx] );
+
+// FCB note 36/37/38/39 → taurus array slot (physical 1,6,2,7 → indices 0,1,2,3)
+function tslot(n)  ( n==36?0 : n==37?2 : n==38?1 : 3 );
+function tget(n)   ( n==36?th0 : n==37?th1 : n==38?th2 : th3 );
+function tset(n,v) ( n==36?(th0=v) : n==37?(th1=v) : n==38?(th2=v) : (th3=v) );
+
+// ── Navigator ────────────────────────────────────────────────────────────
+
+function nav_send_section(s, idx) local(pc, cca, ccb) (
+  pc = get_sect_ch1(s, idx); pc >= 0 ? midi_send(offset, 0xC0, pc, 0);
+  pc = get_sect_ch2(s, idx); pc >= 0 ? midi_send(offset, 0xC1, pc, 0);
+  pc = get_sect_ch3(s, idx); pc >= 0 ? midi_send(offset, 0xC2, pc, 0);
+  pc = get_sect_ch4(s, idx); pc >= 0 ? midi_send(offset, 0xC3, pc, 0);
+  cca = get_sect_cc_a(s, idx); current_cc_a = cca >= 0 ? cca : 11;
+  ccb = get_sect_cc_b(s, idx); current_cc_b = ccb >= 0 ? ccb : 1;
+);
+
+function nav_arm(s) (
+  s >= 1 && s <= 9 ? (
+    current_song = s;
+    current_idx  = 0;
+    nav_send_section(s, 0);
+  );
+);
+
+function nav_delta(d) local(cnt, ni) (
+  current_song > 0 ? (
+    cnt = get_sec_count(current_song);
+    cnt > 0 ? (
+      ni = current_idx + d;
+      ni < 0 ? (ni = 0);
+      ni >= cnt ? (ni = cnt - 1);
+      current_idx = ni;
+      nav_send_section(current_song, ni);
+    );
+  );
+);
+
+// ── Panic ────────────────────────────────────────────────────────────────
+
+function do_panic() local(c) (
+  c = 0;
+  loop(16,
+    midi_send(offset, 0xB0|c, 123, 0);
+    c += 1;
+  );
+  th0 = th1 = th2 = th3 = -1;
+  memset(460, 0, 128);
+  memset(720, 0, 2048);
+);
+
+// ── Sample triggers ──────────────────────────────────────────────────────
+
+function trigger_sample(slot) local(sn) (
+  current_song > 0 ? (
+    sn = get_sample(current_song, current_idx, slot);
+    sn >= 0 ? (
+      midi_send(offset, 0x94, sn, 100);
+    ) : (
+      slot == 2 ? midi_send(offset, 0xB4, 123, 0);   // btn9 → sampler panic
+    );
+  );
+);
+
+// ── Arp ──────────────────────────────────────────────────────────────────
+
+function arp_note_on(ch) local(br, bs, i, on) (
+  mem[600 + ch - 1] ? (
+    br = 720 + (ch-1)*128;
+    bs = 620 + (ch-1)*6;
+    mem[br + note] ? (   // retrigger: clear previous chord on this root
+      i = 0;
+      loop(3,
+        on = note + mem[bs + i*2];
+        (on >= 0 && on <= 127) ? midi_send(offset, 0x80|(ch-1), on, 0);
+        i += 1;
+      );
+    );
+    i = 0;
+    loop(3,
+      on = note + mem[bs + i*2];
+      (on >= 0 && on <= 127) ? midi_send(offset, 0x90|(ch-1), on, vel);
+      i += 1;
+    );
+    mem[br + note] = 1;
+  ) : (
+    midi_send(offset, msg1, msg2, msg3);
+  );
+);
+
+function arp_note_off(ch) local(br, bs, i, on) (
+  mem[600 + ch - 1] ? (
+    br = 720 + (ch-1)*128;
+    bs = 620 + (ch-1)*6;
+    mem[br + note] ? (
+      i = 0;
+      loop(3,
+        on = note + mem[bs + i*2];
+        (on >= 0 && on <= 127) ? midi_send(offset, 0x80|(ch-1), on, 0);
+        i += 1;
+      );
+      mem[br + note] = 0;
+    ) : (
+      midi_send(offset, 0xB0|(ch-1), 123, 0);   // fallback all-notes-off
+    );
+  ) : (
+    midi_send(offset, msg1, msg2, msg3);
+  );
+);
+
+// ── FCB handler ──────────────────────────────────────────────────────────
+
+function handle_fcb() local(slot, target, held) (
+  msg_type == 9 || msg_type == 8 ? (
+    note == 36 || note == 37 || note == 38 || note == 39 ? (
+      slot = tslot(note);
+      msg_type == 9 && vel > 0 ? (
+        target = current_song > 0 ? get_taurus(current_song, slot) : -1;
+        target >= 0 ? (
+          midi_send(offset, 0x92, target, vel);   // CH3 NoteOn
+          tset(note, target);
+        );
+      ) : (
+        held = tget(note);
+        held >= 0 ? (
+          midi_send(offset, 0x82, held, 0);        // CH3 NoteOff
+          tset(note, -1);
+        );
+      );
+    );
+  ) :
+  msg_type == 11 ? (
+    note == 20 && vel >= 64 ? nav_delta(1) :
+    note == 21 && vel >= 64 ? nav_delta(-1) :
+    note == 23 && vel >= 64 ? do_panic() :
+    note == 24 && vel >= 64 ? trigger_sample(0) :
+    note == 25 && vel >= 64 ? trigger_sample(1) :
+    note == 26 && vel >= 64 ? trigger_sample(2) :
+    note == 28 ? midi_send(offset, 0xB0, current_cc_a, vel) :   // ExprA → section CC target on CH1
+    note == 29 ? midi_send(offset, 0xB0, current_cc_b, vel) :   // ExprB → section CC target on CH1
+    (note >= 30 && note <= 38 && vel >= 64) ? nav_arm(note - 29) :
+    0;
+  );
+);
+
+// ── Key split ────────────────────────────────────────────────────────────
+
+function handle_split() local(tch, hch) (
+  msg_type == 9 && vel > 0 ? (
+    tch = note < 60 ? 2 : 1;
+    mem[460 + note] = tch;
+    tch == 2 ? (
+      midi_send(offset, 0x91, note, vel);   // lower zone → CH2
+    ) : (
+      arp_note_on(1);                       // upper zone → CH1 arp
+    );
+  ) : (
+    hch = mem[460 + note];
+    hch <= 0 ? (hch = note < 60 ? 2 : 1);
+    mem[460 + note] = 0;
+    hch == 2 ? (
+      midi_send(offset, 0x81, note, vel);   // lower NoteOff → CH2
+    ) : (
+      arp_note_off(1);                      // upper NoteOff → CH1 arp
+    );
+  );
+);
+
+// ── Song data ────────────────────────────────────────────────────────────
+// Taurus: slot 0=btn1, 1=btn6, 2=btn2, 3=btn7  (physical layout 1,6,2,7)
+mem[0]=40;  mem[1]=-1;  mem[2]=45;  mem[3]=-1;  // S1 Breathe:      E2 —  A2 —
+mem[4]=40;  mem[5]=-1;  mem[6]=47;  mem[7]=-1;  // S2 On the Run:   E2 —  B2 —
+mem[8]=40;  mem[9]=42;  mem[10]=45; mem[11]=-1; // S3 Time:         E2 F# A2 —
+mem[12]=48; mem[13]=-1; mem[14]=43; mem[15]=-1; // S4 Great Gig:    C3 —  G2 —
+mem[16]=40; mem[17]=-1; mem[18]=45; mem[19]=-1; // S5 Money:        E2 —  A2 —
+mem[20]=38; mem[21]=-1; mem[22]=45; mem[23]=-1; // S6 Us and Them:  D2 —  A2 —
+mem[24]=42; mem[25]=-1; mem[26]=47; mem[27]=-1; // S7 Any Colour:   F# —  B2 —
+mem[28]=43; mem[29]=-1; mem[30]=48; mem[31]=-1; // S8 Brain Damage: G2 —  C3 —
+mem[32]=43; mem[33]=-1; mem[34]=48; mem[35]=-1; // S9 Eclipse:      G2 —  C3 —
+
+// Section counts: mem[40 + (s-1)*11 + 10]
+mem[50]=3; mem[61]=3; mem[72]=8; mem[83]=4; mem[94]=5;
+mem[105]=5; mem[116]=4; mem[127]=5; mem[138]=4;
+
+// ── Per-section patches: same mechanism for all channels ─────────────────
+// mem[3000 + (s-1)*10 + idx] = CH1 PC for song s, section idx
+// mem[3100 + ...] = CH2, mem[3200] = CH3, mem[3300] = CH4
+// -1 = no PC sent for that channel on this section
+//
+// All four channels are treated identically.
+// Pressing arm (nav_arm) fires section 0. Pressing fwd/back fires the new section.
+// Every section/channel should have a value; repeat the same PC to hold a patch.
+//
+// Preset reference (Floyd Keys Deluxe — DSOTM section):
+//  0=Rick Wright EP      1=DSOTM Organ         2=Time Intro Bass+EP
+//  3=DSOTM Synth Bass 1  4=Time Intro Mellotron 5=Time Long Fade Organ
+//  6=Time Short Fade Org 7=Time Faded Org Split 8=Time Mellotron
+//  9=Time Mellotron Split 10=Time Verse Bass+EP 11=DSOTM Piano
+// 12=Money EP            13=DSOTM Organ 2      14=ACYL Split
+// 15=ACYL Lead           16=DSOTM Synth Bass 2 17=Brain Damage Lead Split
+// 18=Brain Damage Lead 1 19=Brain Damage Lead 2 20=Rick Wright Organ 1
+
+// ── CH1 — AL-Upper (right hand) ──────────────────────────────────────────
+// EDIT: update per-section values as you map each song's right-hand patches.
+// Current: arm patch repeated for all sections (holds the same patch throughout).
+// S1 Breathe  {EP, EP, RW Org1}:
+mem[3000]=0;  mem[3001]=0;  mem[3002]=20;
+// S2 On the Run  {SynthBass1, SynthBass2, Organ}:
+mem[3010]=3;  mem[3011]=16; mem[3012]=1;
+// S3 Time  {EP, EP, EP, EP, EP, EP, EP, EP}:
+mem[3020]=0;  mem[3021]=0;  mem[3022]=0;  mem[3023]=0;
+mem[3024]=0;  mem[3025]=0;  mem[3026]=0;  mem[3027]=0;
+// S4 Great Gig  {Piano, Piano, Piano, Piano}:
+mem[3030]=11; mem[3031]=11; mem[3032]=11; mem[3033]=11;
+// S5 Money  {MoneyEP, MoneyEP, MoneyEP, MoneyEP, MoneyEP}:
+mem[3040]=12; mem[3041]=12; mem[3042]=12; mem[3043]=12; mem[3044]=12;
+// S6 Us and Them  {EP, EP, EP, EP, EP}:
+mem[3050]=0;  mem[3051]=0;  mem[3052]=0;  mem[3053]=0;  mem[3054]=0;
+// S7 Any Colour  {ACYL Lead×4}:
+mem[3060]=15; mem[3061]=15; mem[3062]=15; mem[3063]=15;
+// S8 Brain Damage  {BDLead1, BDLead1, BDLead1, BDLead1, BDLead1}:
+mem[3070]=18; mem[3071]=18; mem[3072]=18; mem[3073]=18; mem[3074]=18;
+// S9 Eclipse  {RWOrg1, RWOrg1, RWOrg1, RWOrg1}:
+mem[3080]=20; mem[3081]=20; mem[3082]=20; mem[3083]=20;
+
+// ── CH2 — AL-Lower (left hand) ───────────────────────────────────────────
+// S1 Breathe  {DSOTM Organ, RW EP, RW Organ1}:
+mem[3100]=1;  mem[3101]=0;  mem[3102]=20;
+// S2 On the Run  {SynthBass1, SynthBass2, Organ}:
+mem[3110]=3;  mem[3111]=16; mem[3112]=1;
+// S3 Time  {TimeIntro B+EP, TimeIntroMell, TimeVerse B+EP, LongFadeOrg, ShortFadeOrg, FadedOrgSplit, TimeMellotron, DSOTM Organ}:
+mem[3120]=2;  mem[3121]=4;  mem[3122]=10; mem[3123]=5;
+mem[3124]=6;  mem[3125]=7;  mem[3126]=8;  mem[3127]=1;
+// S4 Great Gig  {Piano, RW EP, Organ, RW Organ1}:
+mem[3130]=11; mem[3131]=0;  mem[3132]=1;  mem[3133]=20;
+// S5 Money  {MoneyEP, SynthBass1, Organ, Organ2, Piano}:
+mem[3140]=12; mem[3141]=3;  mem[3142]=1;  mem[3143]=13; mem[3144]=11;
+// S6 Us and Them  {RW Organ1, Organ2, RW EP, Piano, Organ}:
+mem[3150]=20; mem[3151]=13; mem[3152]=0;  mem[3153]=11; mem[3154]=1;
+// S7 Any Colour  {ACYL Split, ACYL Lead, SynthBass1, SynthBass2}:
+mem[3160]=14; mem[3161]=15; mem[3162]=3;  mem[3163]=16;
+// S8 Brain Damage  {Organ, Organ2, BDLeadSplit, BDLead1, BDLead2}:
+mem[3170]=1;  mem[3171]=13; mem[3172]=17; mem[3173]=18; mem[3174]=19;
+// S9 Eclipse  {RW Organ1, Organ, Organ2, Piano}:
+mem[3180]=20; mem[3181]=1;  mem[3182]=13; mem[3183]=11;
+
+// ── CH3 — AL-Bass (Taurus synth) ─────────────────────────────────────────
+// EDIT: update if bass patch changes mid-song. Currently arm patch for all sections.
+// S1 Breathe  {SynthBass1×3}:
+mem[3200]=3;  mem[3201]=3;  mem[3202]=3;
+// S2 On the Run  {SynthBass1×3}:
+mem[3210]=3;  mem[3211]=3;  mem[3212]=3;
+// S3 Time  {SynthBass1×8}:
+mem[3220]=3;  mem[3221]=3;  mem[3222]=3;  mem[3223]=3;
+mem[3224]=3;  mem[3225]=3;  mem[3226]=3;  mem[3227]=3;
+// S4 Great Gig  {SynthBass1×4}:
+mem[3230]=3;  mem[3231]=3;  mem[3232]=3;  mem[3233]=3;
+// S5 Money  {SynthBass1×5}:
+mem[3240]=3;  mem[3241]=3;  mem[3242]=3;  mem[3243]=3;  mem[3244]=3;
+// S6 Us and Them  {SynthBass1×5}:
+mem[3250]=3;  mem[3251]=3;  mem[3252]=3;  mem[3253]=3;  mem[3254]=3;
+// S7 Any Colour  {SynthBass2×4}:
+mem[3260]=16; mem[3261]=16; mem[3262]=16; mem[3263]=16;
+// S8 Brain Damage  {SynthBass1×5}:
+mem[3270]=3;  mem[3271]=3;  mem[3272]=3;  mem[3273]=3;  mem[3274]=3;
+// S9 Eclipse  {SynthBass1×4}:
+mem[3280]=3;  mem[3281]=3;  mem[3282]=3;  mem[3283]=3;
+
+// CH4 — AL-Extra (spare): all -1 until assigned
+
+// Section samples: mem[185 + (s-1)*30 + section*3 + slot], -1 = skip
+// slot: 0=sample_a (btn3), 1=sample_b (btn8), 2=sample_c (btn9/sampler-panic)
+// EDIT: fill in once sampler MIDI notes are mapped.
+// Example — Time (song 3), section 0, clock alarm on btn9:
+//   mem[185 + 2*30 + 0*3 + 2] = 60;   // = mem[247] — replace 60 with actual note
+
+// ── Per-section ExprA CC routing ─────────────────────────────────────────────
+// mem[3400 + (s-1)*10 + idx] = CC for ExprA on this section (-1 = default CC11)
+//
+// EDIT: Verify CC in AL V before uncommenting. Load the preset, open MIDI mapping,
+//       check what CC is assigned to Rotary Speed or Wah. Typical: rotary=CC21, wah=CC4.
+//
+// Organ sections → rotary (uncomment after verifying CC):
+// S1 sec0 (DSOTM Organ):   // mem[3400]=21;
+// S1 sec2 (RW Organ1):     // mem[3402]=21;
+// S3 sec3-5 (org fades):   // mem[3423]=21; mem[3424]=21; mem[3425]=21;
+// S3 sec7 (DSOTM Organ):   // mem[3427]=21;
+// S4 sec2 (Organ):         // mem[3432]=21;
+// S4 sec3 (RW Organ1):     // mem[3433]=21;
+// S6 sec0 (RW Organ1):     // mem[3450]=21;
+// S6 sec1 (Organ2):        // mem[3451]=21;
+// S6 sec4 (Organ):         // mem[3454]=21;
+// S8 sec0 (Organ):         // mem[3470]=21;
+// S8 sec1 (Organ2):        // mem[3471]=21;
+// S9 sec0 (RW Organ1):     // mem[3480]=21;
+// S9 sec1 (Organ):         // mem[3481]=21;
+// S9 sec2 (Organ2):        // mem[3482]=21;
+//
+// Money → wah (all sections, uncomment after verifying CC):
+// mem[3440]=4; mem[3441]=4; mem[3442]=4; mem[3443]=4; mem[3444]=4;
+
+@block
+while(midi_recv(offset, msg1, msg2, msg3)) (
+  msg_type = (msg1 >> 4) & 0xF;
+  ch       = (msg1 & 0xF) + 1;
+  note     = msg2;
+  vel      = msg3;
+
+  // Normalise NoteOn vel=0 → NoteOff
+  msg_type == 9 && vel == 0 ? (
+    msg_type = 8;
+    msg1     = 0x80 | (msg1 & 0x0F);
+  );
+
+  ch == 16 ? handle_fcb() :
+  ch == 1 && (msg_type == 9 || msg_type == 8) ? handle_split() :
+  msg_type == 9 ? arp_note_on(ch) :
+  msg_type == 8 ? arp_note_off(ch) :
+  // Software control CCs (non-FCB, for testing / fallback)
+  msg_type == 11 && note == 110 && vel >= 64 ? (mem[600+ch-1] = !mem[600+ch-1]) :
+  msg_type == 11 && note == 116 && vel >= 64 ? do_panic() :
+  msg_type == 11 && note == 120 && vel >= 64 ? nav_delta(1) :
+  msg_type == 11 && note == 121 && vel >= 64 ? nav_delta(-1) :
+  msg_type == 11 && note == 122              ? nav_arm(vel) :
+  midi_send(offset, msg1, msg2, msg3);
+);
